@@ -320,7 +320,7 @@ pre {
 
 .stats-grid {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   gap: 10px;
 }
 
@@ -469,6 +469,33 @@ pre {
   font-size: 12.5px;
   color: var(--ink-muted);
   margin: 10px 0 0;
+}
+
+.upload-card.drag-active {
+  border-color: var(--ink);
+  background: var(--surface);
+}
+
+.paste-box {
+  margin-top: 12px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-alt);
+}
+
+.paste-textarea {
+  width: 100%;
+  min-height: 96px;
+  margin-top: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: 12px;
+  resize: vertical;
 }
 
 .footer {

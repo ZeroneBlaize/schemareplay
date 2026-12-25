@@ -17,8 +17,10 @@ Recurring vendor, CRM, and ERP CSV drops routinely break weekly data pipelines: 
 - **RFC 4180 Parser & Dialect Auto-Detector** — strips UTF-8 BOMs, auto-detects `,`, `;`, `TAB`, and `|` delimiters, and infers semantic types (`integer`, `float`, `currency`, `date`, `boolean`, `email`, `string`).
 - **Schema-Drift Diff & Fuzzy Header Remapper** — compares your Baseline Contract CSV against any new incoming drop using alias-aware tokenization + Levenshtein similarity + type compatibility, classifying every column as `matched`, `renamed`, `type drift`, or `missing`.
 - **Interactive Per-Column Cleaning Pipeline** — toggle `trim`, `nulls`, `$->num` currency stripping, `ISO date` normalization, `lower`/`upper`, default backfills, duplicate row removal, and extra-column dropping.
-- **Replayable `.schemareplay.json` Recipes** — save your mapping + cleaning rules once, then drop Week 3 / Week 4 CSV exports onto the same recipe.
-- **1-Click `pandas` & DuckDB Codegen** — copy or download deterministic, safely escaped Python `pandas` and DuckDB SQL scripts directly from your active recipe.
+- **Drag-and-Drop, Paste & Batch Multi-File Replay** — drag CSV/TSV files directly onto the dropzones, paste raw rows straight from Excel/Slack, or drop multiple weekly files at once to merge and clean them together.
+- **Row-Level Validation Contract & Quarantined Bad-Rows CSV** — toggle `req` (required), `type` (strict type match), and `uniq` (uniqueness) per column to route malformed records into a downloadable `quarantined_rows.csv` with exact failure reasons while keeping `normalized_output.csv` spotless.
+- **Replayable `.schemareplay.json` Recipes** — save your mapping, split/merge, validation, and cleaning rules once, then drop Week 3 / Week 4 CSV exports onto the same recipe.
+- **1-Click `pandas`, `Polars` & DuckDB Codegen** — copy deterministic, safely escaped Python (`pandas` & `Polars`) and DuckDB SQL scripts directly from your active recipe.
 
 ---
 

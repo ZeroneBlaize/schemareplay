@@ -1,6 +1,8 @@
-import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type DragEvent } from 'react';
 import {
+  AlertTriangle,
   Check,
+  ClipboardPaste,
   Code2,
   Copy,
   Download,
@@ -12,7 +14,7 @@ import {
   Table2,
   Upload,
 } from 'lucide-react';
-import { generateDuckDbSql, generatePandasScript } from './lib/codegen';
+import { generateDuckDbSql, generatePandasScript, generatePolarsScript } from './lib/codegen';
 import { parseCsv, serializeCsv, type ParsedTable } from './lib/csvParser';
 import { PRESETS } from './lib/presets';
 import {
@@ -64,6 +66,9 @@ export function App() {
   );
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [recipeMessage, setRecipeMessage] = useState<string>('');
+  const [pasteTarget, setPasteTarget] = useState<'baseline' | 'incoming' | null>(null);
+  const [pasteText, setPasteText] = useState<string>('');
+  const [dragTarget, setDragTarget] = useState<'baseline' | 'incoming' | null>(null);
 
   const baseInputRef = useRef<HTMLInputElement | null>(null);
   const incInputRef = useRef<HTMLInputElement | null>(null);
@@ -75,6 +80,7 @@ export function App() {
 
   const replay = useMemo(() => replayRecipe(incoming, recipe), [incoming, recipe]);
   const pandasCode = useMemo(() => generatePandasScript(recipe, incoming.name), [recipe, incoming.name]);
+  const polarsCode = useMemo(() => generatePolarsScript(recipe, incoming.name), [recipe, incoming.name]);
   const duckDbSql = useMemo(() => generateDuckDbSql(recipe, incoming.name), [recipe, incoming.name]);
 
   const loadPreset = (id: string) => {
@@ -89,25 +95,88 @@ export function App() {
     setRecipeMessage('');
   };
 
-  const handleCsvUpload = (role: 'baseline' | 'incoming') => (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      const text = typeof reader.result === 'string' ? reader.result : '';
-      const parsed = parseCsv(text, file.name);
+  const ingestFiles = async (role: 'baseline' | 'incoming', files: File[]) => {
+    if (files.length === 0) return;
+    if (role === 'baseline' || files.length === 1) {
+      const f = files[0];
+      const text = await f.text();
+      const parsed = parseCsv(text, f.name);
       if (role === 'baseline') {
         setBaseline(parsed);
-        setRecipe(diffSchemas(parsed, incoming, file.name.replace(/\.[^.]+$/, '')));
+        setRecipe(diffSchemas(parsed, incoming, f.name.replace(/\.[^.]+$/, '')));
       } else {
         setIncoming(parsed);
         setRecipe(diffSchemas(baseline, parsed, recipe.recipeName));
       }
       setPresetId('custom');
-      setRecipeMessage(`Loaded ${file.name} (${parsed.rows.length} rows, ${parsed.headers.length} columns).`);
+      setRecipeMessage(`Loaded ${f.name} (${parsed.rows.length} rows, ${parsed.headers.length} columns).`);
+      return;
+    }
+
+    // Batch multi-file incoming replay: parse and union rows across all dropped weekly CSVs
+    const tables = await Promise.all(files.map(async (f) => parseCsv(await f.text(), f.name)));
+    const first = tables[0];
+    const unionHeaders = Array.from(new Set(tables.flatMap((t) => t.headers)));
+    const mergedRows: string[][] = [];
+    for (const tbl of tables) {
+      const idxMap = new Map(tbl.headers.map((h, i) => [h, i]));
+      for (const r of tbl.rows) {
+        mergedRows.push(unionHeaders.map((h) => (idxMap.has(h) ? (r[idxMap.get(h)!] ?? '') : '')));
+      }
+    }
+    const batchTable: ParsedTable = {
+      name: `${files.length}_files_batch.csv`,
+      delimiter: first.delimiter,
+      hadBom: tables.some((t) => t.hadBom),
+      headers: unionHeaders,
+      rows: mergedRows,
     };
-    reader.readAsText(file);
+    setIncoming(batchTable);
+    setRecipe(diffSchemas(baseline, batchTable, recipe.recipeName));
+    setPresetId('custom');
+    setRecipeMessage(
+      `Batch merged ${files.length} incoming CSV files (${mergedRows.length} total rows, ${unionHeaders.length} columns).`,
+    );
+  };
+
+  const handleCsvUpload = (role: 'baseline' | 'incoming') => (e: ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files ?? []);
+    if (files.length > 0) void ingestFiles(role, files);
     e.target.value = '';
+  };
+
+  const handleDropZone = (role: 'baseline' | 'incoming') => (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setDragTarget(null);
+    const files = Array.from(e.dataTransfer.files);
+    if (files.length > 0) void ingestFiles(role, files);
+  };
+
+  const handleApplyPaste = () => {
+    if (!pasteTarget || !pasteText.trim()) return;
+    const parsed = parseCsv(pasteText, `pasted_${pasteTarget}.csv`);
+    if (pasteTarget === 'baseline') {
+      setBaseline(parsed);
+      setRecipe(diffSchemas(parsed, incoming, 'pasted_recipe'));
+    } else {
+      setIncoming(parsed);
+      setRecipe(diffSchemas(baseline, parsed, recipe.recipeName));
+    }
+    setPresetId('custom');
+    setRecipeMessage(
+      `Parsed pasted ${pasteTarget} data (${parsed.rows.length} rows, delimiter "${parsed.delimiter === '\t' ? 'TAB' : parsed.delimiter}").`,
+    );
+    setPasteTarget(null);
+    setPasteText('');
+  };
+
+  const toggleConstraint = (targetColumn: string, key: 'required' | 'enforceType' | 'unique') => {
+    setRecipe((prev) => ({
+      ...prev,
+      mappings: prev.mappings.map((m) =>
+        m.targetColumn === targetColumn ? { ...m, [key]: !m[key] } : m,
+      ),
+    }));
   };
 
   const handleRecipeImport = (e: ChangeEvent<HTMLInputElement>) => {
@@ -225,7 +294,7 @@ export function App() {
                 onClick={() => setActiveTab('code')}
               >
                 <Code2 size={14} />
-                Python / DuckDB
+                Codegen
               </button>
             </div>
 
@@ -309,6 +378,7 @@ export function App() {
             <input
               ref={incInputRef}
               type="file"
+              multiple
               accept=".csv,.tsv,.txt"
               hidden
               onChange={handleCsvUpload('incoming')}
@@ -322,44 +392,116 @@ export function App() {
             />
 
             <div className="upload-grid">
-              <div className="upload-card">
+              <div
+                className={`upload-card ${dragTarget === 'baseline' ? 'drag-active' : ''}`}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDragTarget('baseline');
+                }}
+                onDragLeave={() => setDragTarget(null)}
+                onDrop={handleDropZone('baseline')}
+              >
                 <div>
-                  <div className="upload-meta">Baseline Contract CSV</div>
+                  <div className="upload-meta">Baseline Contract CSV (drop or paste)</div>
                   <div className="upload-name">{baseline.name}</div>
                   <div className="upload-meta">
                     {baseline.headers.length} cols &middot; {baseline.rows.length} rows &middot; delimiter{' '}
                     <code>{baseline.delimiter === '\t' ? 'TAB' : baseline.delimiter}</code>
                   </div>
                 </div>
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  onClick={() => baseInputRef.current?.click()}
-                >
-                  <FileSpreadsheet size={14} />
-                  Replace Baseline
-                </button>
+                <div className="btn-group">
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={() => {
+                      setPasteTarget(pasteTarget === 'baseline' ? null : 'baseline');
+                      setPasteText('');
+                    }}
+                  >
+                    <ClipboardPaste size={14} />
+                    Paste
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={() => baseInputRef.current?.click()}
+                  >
+                    <FileSpreadsheet size={14} />
+                    Replace
+                  </button>
+                </div>
               </div>
 
-              <div className="upload-card">
+              <div
+                className={`upload-card ${dragTarget === 'incoming' ? 'drag-active' : ''}`}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDragTarget('incoming');
+                }}
+                onDragLeave={() => setDragTarget(null)}
+                onDrop={handleDropZone('incoming')}
+              >
                 <div>
-                  <div className="upload-meta">New Incoming Drop CSV</div>
+                  <div className="upload-meta">Incoming Drop CSV(s) — drop 1+ files for batch replay</div>
                   <div className="upload-name">{incoming.name}</div>
                   <div className="upload-meta">
                     {incoming.headers.length} cols &middot; {incoming.rows.length} rows &middot; delimiter{' '}
                     <code>{incoming.delimiter === '\t' ? 'TAB' : incoming.delimiter}</code>
                   </div>
                 </div>
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  onClick={() => incInputRef.current?.click()}
-                >
-                  <FileSpreadsheet size={14} />
-                  Upload Incoming
-                </button>
+                <div className="btn-group">
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={() => {
+                      setPasteTarget(pasteTarget === 'incoming' ? null : 'incoming');
+                      setPasteText('');
+                    }}
+                  >
+                    <ClipboardPaste size={14} />
+                    Paste
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={() => incInputRef.current?.click()}
+                  >
+                    <FileSpreadsheet size={14} />
+                    Upload 1+
+                  </button>
+                </div>
               </div>
             </div>
+
+            {pasteTarget && (
+              <div className="paste-box">
+                <label htmlFor="csv-paste-area" className="upload-meta">
+                  Paste raw CSV / TSV from Excel or Slack for <strong>{pasteTarget}</strong>:
+                </label>
+                <textarea
+                  id="csv-paste-area"
+                  className="paste-textarea"
+                  placeholder="col_a,col_b&#10;val_1,val_2"
+                  value={pasteText}
+                  onChange={(e) => setPasteText(e.target.value)}
+                />
+                <div className="btn-group" style={{ marginTop: 8 }}>
+                  <button type="button" className="btn-primary" onClick={handleApplyPaste}>
+                    Parse Pasted Data
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={() => {
+                      setPasteTarget(null);
+                      setPasteText('');
+                    }}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )}
 
             {recipeMessage && <p className="banner-note">{recipeMessage}</p>}
           </div>
@@ -395,6 +537,12 @@ export function App() {
               {replay.stats.outputRows}
             </div>
             <div className="stat-lbl">Clean Output Rows</div>
+          </div>
+          <div className="stat-card">
+            <div className="stat-val" data-testid="stat-quarantined">
+              {replay.stats.quarantinedCount}
+            </div>
+            <div className="stat-lbl">Quarantined Rows</div>
           </div>
         </section>
 
@@ -436,6 +584,7 @@ export function App() {
                       <th>Incoming Source Mapping</th>
                       <th>Types (Expected -&gt; Seen)</th>
                       <th>Cleaning Transforms / Default</th>
+                      <th>Row Contract</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -497,6 +646,34 @@ export function App() {
                             />
                           )}
                         </td>
+                        <td>
+                          <div className="ops-wrap">
+                            <button
+                              type="button"
+                              className="op-chip"
+                              aria-pressed={Boolean(rule.required)}
+                              onClick={() => toggleConstraint(rule.targetColumn, 'required')}
+                            >
+                              req
+                            </button>
+                            <button
+                              type="button"
+                              className="op-chip"
+                              aria-pressed={Boolean(rule.enforceType)}
+                              onClick={() => toggleConstraint(rule.targetColumn, 'enforceType')}
+                            >
+                              type
+                            </button>
+                            <button
+                              type="button"
+                              className="op-chip"
+                              aria-pressed={Boolean(rule.unique)}
+                              onClick={() => toggleConstraint(rule.targetColumn, 'unique')}
+                            >
+                              uniq
+                            </button>
+                          </div>
+                        </td>
                       </tr>
                     ))}
                   </tbody>
@@ -519,56 +696,117 @@ export function App() {
         )}
 
         {activeTab === 'preview' && (
-          <section className="panel">
-            <div className="panel-head">
-              <h2 className="panel-title">
-                Normalized Output Preview ({replay.stats.outputRows} rows &times; {replay.headers.length}{' '}
-                columns)
-              </h2>
-              <button
-                type="button"
-                className="btn-primary"
-                onClick={() =>
-                  downloadText(
-                    'normalized_output.csv',
-                    serializeCsv(replay.headers, replay.rows),
-                    'text/csv;charset=utf-8',
-                  )
-                }
-              >
-                <Download size={14} />
-                Download CSV
-              </button>
-            </div>
-            <div className="panel-body">
-              <div className="table-scroll">
-                <table className="data-table">
-                  <thead>
-                    <tr>
-                      <th>#</th>
-                      {replay.headers.map((h) => (
-                        <th key={h}>
-                          <code>{h}</code>
-                        </th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {replay.rows.slice(0, 50).map((row, rIdx) => (
-                      <tr key={`row-${rIdx}`}>
-                        <td>{rIdx + 1}</td>
-                        {row.map((cell, cIdx) => (
-                          <td key={`cell-${rIdx}-${cIdx}`}>
-                            {cell === '' ? <span style={{ color: 'var(--ink-muted)' }}>NULL</span> : cell}
-                          </td>
+          <>
+            <section className="panel">
+              <div className="panel-head">
+                <h2 className="panel-title">
+                  Normalized Output Preview ({replay.stats.outputRows} rows &times; {replay.headers.length}{' '}
+                  columns)
+                </h2>
+                <div className="btn-group">
+                  {replay.quarantinedRows.length > 0 && (
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      onClick={() =>
+                        downloadText(
+                          'quarantined_rows.csv',
+                          serializeCsv(
+                            ['source_row', 'quarantine_reason', ...replay.headers],
+                            replay.quarantinedRows.map((q) => [String(q.rowNumber), q.reason, ...q.cells]),
+                          ),
+                          'text/csv;charset=utf-8',
+                        )
+                      }
+                    >
+                      <AlertTriangle size={14} />
+                      Export Quarantined ({replay.quarantinedRows.length})
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    onClick={() =>
+                      downloadText(
+                        'normalized_output.csv',
+                        serializeCsv(replay.headers, replay.rows),
+                        'text/csv;charset=utf-8',
+                      )
+                    }
+                  >
+                    <Download size={14} />
+                    Download Clean CSV
+                  </button>
+                </div>
+              </div>
+              <div className="panel-body">
+                <div className="table-scroll">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>#</th>
+                        {replay.headers.map((h) => (
+                          <th key={h}>
+                            <code>{h}</code>
+                          </th>
                         ))}
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody>
+                      {replay.rows.slice(0, 50).map((row, rIdx) => (
+                        <tr key={`row-${rIdx}`}>
+                          <td>{rIdx + 1}</td>
+                          {row.map((cell, cIdx) => (
+                            <td key={`cell-${rIdx}-${cIdx}`}>
+                              {cell === '' ? <span style={{ color: 'var(--ink-muted)' }}>NULL</span> : cell}
+                            </td>
+                          ))}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
               </div>
-            </div>
-          </section>
+            </section>
+
+            {replay.quarantinedRows.length > 0 && (
+              <section className="panel">
+                <div className="panel-head">
+                  <h2 className="panel-title">
+                    Quarantined Rows Failing Contract ({replay.quarantinedRows.length})
+                  </h2>
+                </div>
+                <div className="panel-body">
+                  <div className="table-scroll">
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          <th>CSV Row</th>
+                          <th>Failure Reason</th>
+                          {replay.headers.map((h) => (
+                            <th key={`qh-${h}`}>
+                              <code>{h}</code>
+                            </th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {replay.quarantinedRows.slice(0, 50).map((q) => (
+                          <tr key={`qrow-${q.rowNumber}`}>
+                            <td>#{q.rowNumber}</td>
+                            <td style={{ color: 'var(--danger)' }}>{q.reason}</td>
+                            {q.cells.map((cell, cIdx) => (
+                              <td key={`qcell-${q.rowNumber}-${cIdx}`}>{cell || 'NULL'}</td>
+                            ))}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </section>
+            )}
+          </>
         )}
 
         {activeTab === 'code' && (
@@ -593,6 +831,25 @@ export function App() {
             </section>
 
             <section className="panel">
+              <div className="panel-head">
+                <h2 className="panel-title">Python Polars Replay Script</h2>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => void copySnippet('polars', polarsCode)}
+                >
+                  {copiedKey === 'polars' ? <Check size={14} /> : <Copy size={14} />}
+                  {copiedKey === 'polars' ? 'Copied' : 'Copy Polars'}
+                </button>
+              </div>
+              <div className="panel-body">
+                <pre className="code-pre">
+                  <code>{polarsCode}</code>
+                </pre>
+              </div>
+            </section>
+
+            <section className="panel" style={{ gridColumn: '1 / -1' }}>
               <div className="panel-head">
                 <h2 className="panel-title">DuckDB SQL Replay Query</h2>
                 <button

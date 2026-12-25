@@ -19,6 +19,16 @@ export interface ColumnMappingRule {
   observedType: ColumnType | null;
   transforms: TransformOp[];
   defaultValue: string;
+  /** Optional row-level validation contract */
+  required?: boolean;
+  enforceType?: boolean;
+  unique?: boolean;
+  /** Optional multi-column merge (e.g. ["first_name", "last_name"]) */
+  mergeSources?: string[];
+  mergeSeparator?: string;
+  /** Optional column split (e.g. split "full_name" by " " taking part 0) */
+  splitDelimiter?: string;
+  splitPartIndex?: number;
 }
 
 export interface SchemaRecipe {
@@ -33,6 +43,7 @@ export interface SchemaRecipe {
 export interface ReplayStats {
   inputRows: number;
   outputRows: number;
+  quarantinedCount: number;
   duplicatesRemoved: number;
   cellsCleaned: number;
   nullsNormalized: number;
@@ -40,9 +51,16 @@ export interface ReplayStats {
   missingFilled: number;
 }
 
+export interface QuarantinedRow {
+  rowNumber: number;
+  reason: string;
+  cells: string[];
+}
+
 export interface ReplayResult {
   headers: string[];
   rows: string[][];
+  quarantinedRows: QuarantinedRow[];
   stats: ReplayStats;
 }
 
@@ -310,6 +328,16 @@ export function applyCellTransforms(
   return { value: val, changed: val !== raw, normalizedNull };
 }
 
+function checkExpectedType(val: string, expected: ColumnType): boolean {
+  if (val === '') return true;
+  if (expected === 'integer') return /^[+-]?\d+$/.test(val);
+  if (expected === 'float' || expected === 'currency') return /^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(val);
+  if (expected === 'date') return /^\d{4}-\d{2}-\d{2}$/.test(val);
+  if (expected === 'email') return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(val);
+  if (expected === 'boolean') return /^(?:true|false|yes|no|0|1)$/i.test(val);
+  return true;
+}
+
 export function replayRecipe(incoming: ParsedTable, recipe: SchemaRecipe): ReplayResult {
   const inIdx = new Map(incoming.headers.map((h, i) => [h, i]));
   const extraCols = recipe.dropUnmappedColumns ? [] : recipe.unmappedIncoming;
@@ -320,22 +348,63 @@ export function replayRecipe(incoming: ParsedTable, recipe: SchemaRecipe): Repla
   let missingFilled = 0;
   let duplicatesRemoved = 0;
   const seenRowKeys = new Set<string>();
-  const outRows: string[][] = [];
+  const uniqueTrackers = new Map<string, Set<string>>();
+  for (const rule of recipe.mappings) {
+    if (rule.unique) uniqueTrackers.set(rule.targetColumn, new Set<string>());
+  }
 
-  for (const row of incoming.rows) {
+  const outRows: string[][] = [];
+  const quarantinedRows: QuarantinedRow[] = [];
+
+  for (let rowIdx = 0; rowIdx < incoming.rows.length; rowIdx++) {
+    const row = incoming.rows[rowIdx];
     const built: string[] = [];
+    const rowErrors: string[] = [];
+
     for (const rule of recipe.mappings) {
-      if (rule.sourceColumn && inIdx.has(rule.sourceColumn)) {
-        const rawVal = row[inIdx.get(rule.sourceColumn)!] ?? '';
+      let cellVal = '';
+      if (rule.mergeSources && rule.mergeSources.length > 0) {
+        const sep = rule.mergeSeparator ?? ' ';
+        const parts = rule.mergeSources
+          .map((src) => {
+            const idx = inIdx.get(src);
+            return idx !== undefined ? (row[idx] ?? '').trim() : '';
+          })
+          .filter(Boolean);
+        const res = applyCellTransforms(parts.join(sep), rule.transforms);
+        cellVal = res.value;
+        cellsCleaned += 1;
+      } else if (rule.sourceColumn && inIdx.has(rule.sourceColumn)) {
+        let rawVal = row[inIdx.get(rule.sourceColumn)!] ?? '';
+        if (rule.splitDelimiter !== undefined && rule.splitDelimiter !== '') {
+          const parts = rawVal.split(rule.splitDelimiter);
+          rawVal = parts[rule.splitPartIndex ?? 0] ?? '';
+        }
         const res = applyCellTransforms(rawVal, rule.transforms);
         if (res.changed) cellsCleaned += 1;
         if (res.normalizedNull) nullsNormalized += 1;
-        built.push(res.value);
+        cellVal = res.value;
       } else {
         missingFilled += 1;
-        built.push(rule.defaultValue);
+        cellVal = rule.defaultValue;
       }
+
+      if (rule.required && cellVal === '') {
+        rowErrors.push(`${rule.targetColumn}: required value is empty`);
+      }
+      if (rule.enforceType && cellVal !== '' && !checkExpectedType(cellVal, rule.expectedType)) {
+        rowErrors.push(`${rule.targetColumn}: "${cellVal}" is not valid ${rule.expectedType}`);
+      }
+      if (rule.unique && cellVal !== '') {
+        const tracker = uniqueTrackers.get(rule.targetColumn)!;
+        if (tracker.has(cellVal)) {
+          rowErrors.push(`${rule.targetColumn}: duplicate unique value "${cellVal}"`);
+        }
+      }
+
+      built.push(cellVal);
     }
+
     for (const extra of extraCols) {
       const idx = inIdx.get(extra);
       built.push(idx !== undefined ? (row[idx] ?? '').trim() : '');
@@ -349,6 +418,23 @@ export function replayRecipe(incoming: ParsedTable, recipe: SchemaRecipe): Repla
       }
       seenRowKeys.add(key);
     }
+
+    if (rowErrors.length > 0) {
+      quarantinedRows.push({
+        rowNumber: rowIdx + 2,
+        reason: rowErrors.join('; '),
+        cells: built,
+      });
+      continue;
+    }
+
+    // Record unique keys only for accepted clean rows
+    recipe.mappings.forEach((rule, idx) => {
+      if (rule.unique && built[idx] !== '') {
+        uniqueTrackers.get(rule.targetColumn)?.add(built[idx]);
+      }
+    });
+
     outRows.push(built);
   }
 
@@ -359,9 +445,11 @@ export function replayRecipe(incoming: ParsedTable, recipe: SchemaRecipe): Repla
   return {
     headers: outHeaders,
     rows: outRows,
+    quarantinedRows,
     stats: {
       inputRows: incoming.rows.length,
       outputRows: outRows.length,
+      quarantinedCount: quarantinedRows.length,
       duplicatesRemoved,
       cellsCleaned,
       nullsNormalized,
