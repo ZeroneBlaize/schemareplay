@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type DragEvent } from 'react';
 import {
   AlertTriangle,
+  BookmarkPlus,
   Check,
   ClipboardPaste,
   Code2,
@@ -10,8 +11,10 @@ import {
   FileSpreadsheet,
   GitCompareArrows,
   Moon,
+  Scissors,
   Sun,
   Table2,
+  Trash2,
   Upload,
 } from 'lucide-react';
 import { generateDuckDbSql, generatePandasScript, generatePolarsScript } from './lib/codegen';
@@ -46,6 +49,26 @@ function downloadText(filename: string, content: string, mime = 'text/plain;char
   URL.revokeObjectURL(url);
 }
 
+const RECIPE_LIB_KEY = 'schemareplay_library_v1';
+
+interface SavedRecipeEntry {
+  id: string;
+  name: string;
+  savedAt: string;
+  recipe: SchemaRecipe;
+}
+
+function loadRecipeLibrary(): SavedRecipeEntry[] {
+  try {
+    const raw = localStorage.getItem(RECIPE_LIB_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as SavedRecipeEntry[];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
 export function App() {
   const [theme, setTheme] = useState<'light' | 'dark'>('light');
   const [activeTab, setActiveTab] = useState<ActiveTab>('diff');
@@ -69,6 +92,9 @@ export function App() {
   const [pasteTarget, setPasteTarget] = useState<'baseline' | 'incoming' | null>(null);
   const [pasteText, setPasteText] = useState<string>('');
   const [dragTarget, setDragTarget] = useState<'baseline' | 'incoming' | null>(null);
+  const [library, setLibrary] = useState<SavedRecipeEntry[]>(() => loadRecipeLibrary());
+  const [saveName, setSaveName] = useState<string>('');
+  const [expandedSplitCol, setExpandedSplitCol] = useState<string | null>(null);
 
   const baseInputRef = useRef<HTMLInputElement | null>(null);
   const incInputRef = useRef<HTMLInputElement | null>(null);
@@ -77,6 +103,14 @@ export function App() {
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
   }, [theme]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(RECIPE_LIB_KEY, JSON.stringify(library));
+    } catch {
+      // ignore storage quota failures
+    }
+  }, [library]);
 
   const replay = useMemo(() => replayRecipe(incoming, recipe), [incoming, recipe]);
   const pandasCode = useMemo(() => generatePandasScript(recipe, incoming.name), [recipe, incoming.name]);
@@ -176,6 +210,53 @@ export function App() {
       mappings: prev.mappings.map((m) =>
         m.targetColumn === targetColumn ? { ...m, [key]: !m[key] } : m,
       ),
+    }));
+  };
+
+  const handleSaveToLibrary = () => {
+    const name = (saveName.trim() || recipe.recipeName || 'Vendor Recipe').slice(0, 48);
+    const entry: SavedRecipeEntry = {
+      id: `rec_${Date.now()}`,
+      name,
+      savedAt: new Date().toISOString().slice(0, 10),
+      recipe: { ...recipe, recipeName: name },
+    };
+    setLibrary((prev) => [entry, ...prev.filter((r) => r.name !== name)].slice(0, 20));
+    setSaveName('');
+    setRecipeMessage(`Saved "${name}" to browser Recipe Library.`);
+  };
+
+  const updateSplitRule = (targetColumn: string, delimiter: string, partIndex: number) => {
+    setRecipe((prev) => ({
+      ...prev,
+      mappings: prev.mappings.map((m) =>
+        m.targetColumn === targetColumn
+          ? {
+              ...m,
+              splitDelimiter: delimiter || undefined,
+              splitPartIndex: delimiter ? Math.max(0, partIndex) : undefined,
+              mergeSources: undefined,
+            }
+          : m,
+      ),
+    }));
+  };
+
+  const updateMergeRule = (targetColumn: string, secondCol: string, separator: string) => {
+    setRecipe((prev) => ({
+      ...prev,
+      mappings: prev.mappings.map((m) => {
+        if (m.targetColumn !== targetColumn) return m;
+        if (!secondCol || !m.sourceColumn) {
+          return { ...m, mergeSources: undefined, mergeSeparator: undefined };
+        }
+        return {
+          ...m,
+          mergeSources: [m.sourceColumn, secondCol],
+          mergeSeparator: separator,
+          splitDelimiter: undefined,
+        };
+      }),
     }));
   };
 
@@ -504,6 +585,54 @@ export function App() {
             )}
 
             {recipeMessage && <p className="banner-note">{recipeMessage}</p>}
+
+            <div className="library-bar" aria-label="Local Recipe Library">
+              <div className="library-save-group">
+                <input
+                  type="text"
+                  className="default-input"
+                  placeholder="Save recipe name (e.g. Stripe Weekly)..."
+                  aria-label="Recipe library name"
+                  value={saveName}
+                  onChange={(e) => setSaveName(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  data-testid="save-library-btn"
+                  onClick={handleSaveToLibrary}
+                >
+                  <BookmarkPlus size={14} />
+                  Save Local
+                </button>
+              </div>
+              {library.length > 0 && (
+                <div className="library-chips">
+                  {library.map((entry) => (
+                    <span key={entry.id} className="lib-chip">
+                      <button
+                        type="button"
+                        className="lib-chip-load"
+                        onClick={() => {
+                          setRecipe(entry.recipe);
+                          setRecipeMessage(`Loaded local recipe "${entry.name}" (${entry.savedAt}).`);
+                        }}
+                      >
+                        {entry.name}
+                      </button>
+                      <button
+                        type="button"
+                        className="lib-chip-del"
+                        aria-label={`Delete saved recipe ${entry.name}`}
+                        onClick={() => setLibrary((prev) => prev.filter((r) => r.id !== entry.id))}
+                      >
+                        <Trash2 size={11} />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
         </section>
 
@@ -622,18 +751,92 @@ export function App() {
                         </td>
                         <td>
                           {rule.sourceColumn ? (
-                            <div className="ops-wrap">
-                              {ALL_OPS.map((item) => (
+                            <div>
+                              <div className="ops-wrap">
+                                {ALL_OPS.map((item) => (
+                                  <button
+                                    key={item.op}
+                                    type="button"
+                                    className="op-chip"
+                                    aria-pressed={rule.transforms.includes(item.op)}
+                                    onClick={() => toggleTransform(rule.targetColumn, item.op)}
+                                  >
+                                    {item.label}
+                                  </button>
+                                ))}
                                 <button
-                                  key={item.op}
                                   type="button"
                                   className="op-chip"
-                                  aria-pressed={rule.transforms.includes(item.op)}
-                                  onClick={() => toggleTransform(rule.targetColumn, item.op)}
+                                  aria-pressed={
+                                    expandedSplitCol === rule.targetColumn ||
+                                    Boolean(rule.splitDelimiter) ||
+                                    Boolean(rule.mergeSources?.length)
+                                  }
+                                  onClick={() =>
+                                    setExpandedSplitCol((curr) =>
+                                      curr === rule.targetColumn ? null : rule.targetColumn,
+                                    )
+                                  }
+                                  title="Configure column Split or Merge"
                                 >
-                                  {item.label}
+                                  <Scissors size={10} style={{ marginRight: 3, verticalAlign: 'middle' }} />
+                                  split/merge
                                 </button>
-                              ))}
+                              </div>
+                              {expandedSplitCol === rule.targetColumn && (
+                                <div className="split-merge-row">
+                                  <input
+                                    type="text"
+                                    className="mini-input"
+                                    placeholder="Split delim"
+                                    aria-label={`Split delimiter for ${rule.targetColumn}`}
+                                    value={rule.splitDelimiter ?? ''}
+                                    onChange={(e) =>
+                                      updateSplitRule(
+                                        rule.targetColumn,
+                                        e.target.value,
+                                        rule.splitPartIndex ?? 0,
+                                      )
+                                    }
+                                  />
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    max={9}
+                                    className="mini-input num"
+                                    aria-label={`Split part index for ${rule.targetColumn}`}
+                                    value={rule.splitPartIndex ?? 0}
+                                    onChange={(e) =>
+                                      updateSplitRule(
+                                        rule.targetColumn,
+                                        rule.splitDelimiter ?? ' ',
+                                        Number.parseInt(e.target.value, 10) || 0,
+                                      )
+                                    }
+                                  />
+                                  <select
+                                    className="mini-select"
+                                    aria-label={`Merge second column into ${rule.targetColumn}`}
+                                    value={rule.mergeSources?.[1] ?? ''}
+                                    onChange={(e) =>
+                                      updateMergeRule(
+                                        rule.targetColumn,
+                                        e.target.value,
+                                        rule.mergeSeparator ?? ' ',
+                                      )
+                                    }
+                                  >
+                                    <option value="">+ Merge col...</option>
+                                    {incoming.headers
+                                      .filter((h) => h !== rule.sourceColumn)
+                                      .map((h) => (
+                                        <option key={h} value={h}>
+                                          + {h}
+                                        </option>
+                                      ))}
+                                  </select>
+                                </div>
+                              )}
                             </div>
                           ) : (
                             <input

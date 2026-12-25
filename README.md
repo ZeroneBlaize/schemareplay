@@ -20,6 +20,7 @@ Recurring vendor, CRM, and ERP CSV drops routinely break weekly data pipelines: 
 - **Drag-and-Drop, Paste & Batch Multi-File Replay** — drag CSV/TSV files directly onto the dropzones, paste raw rows straight from Excel/Slack, or drop multiple weekly files at once to merge and clean them together.
 - **Row-Level Validation Contract & Quarantined Bad-Rows CSV** — toggle `req` (required), `type` (strict type match), and `uniq` (uniqueness) per column to route malformed records into a downloadable `quarantined_rows.csv` with exact failure reasons while keeping `normalized_output.csv` spotless.
 - **Replayable `.schemareplay.json` Recipes** — save your mapping, split/merge, validation, and cleaning rules once, then drop Week 3 / Week 4 CSV exports onto the same recipe.
+- **Local Recipe Library (`localStorage`) & Split/Merge UI** — save and reload named vendor recipes locally in your browser every week without hunting for JSON files, and split or merge columns inline (`full_name` ↔ `first_name` + `last_name`).
 - **1-Click `pandas`, `Polars` & DuckDB Codegen** — copy deterministic, safely escaped Python (`pandas` & `Polars`) and DuckDB SQL scripts directly from your active recipe.
 
 ---
